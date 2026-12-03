@@ -1,0 +1,519 @@
+name: Build Windows on ARM64 app-image
+
+# 在 GitHub 托管的 Windows 11 ARM64 runner（windows-11-arm）上，用原生 aarch64
+# JDK 21 直接走 javac -> jar -> jpackage，产出「解压即用、不需要另装 Java」的
+# app-image 压缩包。
+#
+# 为什么不用项目自带的 Gradle：
+#   1. Gradle 直到 9.2.0（2025-10-29）才支持在 Windows ARM64 上运行；仓库里的
+#      8.14.3 Wrapper 在 ARM64 上会因 native-platform 没有 win32-aarch64 而失败
+#      （典型报错 "WindowsRegistry is not supported on this operating system"）。
+#   2. Gradle 9.2 + JDK 21 aarch64 的组合存在挂起风险（JDK-8371740：
+#      LinkedTransferQueue.poll() 竞态，JDK 26 才修），需要额外再拉一个 JDK 17/25
+#      来跑 Gradle 本身。
+#   因此这里绕开整条 Gradle 链路，只用 JDK 自带工具复刻 build.gradle.kts 里的
+#   build + stageApp + packageApp 三步。依赖坐标、--add-modules 等都在运行时从
+#   build.gradle.kts 读取/校验，上游若改动会在 CI 里直接失败，而不是静默漂移。
+#
+# 前提：windows-11-arm 这个 label 只对公开仓库开放（私有仓库用了会直接失败）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号 x.y.z；留空则读 shimeji-ee-snow/build.gradle.kts 里的 version'
+        required: false
+        default: ''
+      release_tag:
+        description: 'Release tag；留空则 v<version>-woa-arm64'
+        required: false
+        default: ''
+      prerelease:
+        description: '标记为预发布'
+        type: boolean
+        default: false
+      publish:
+        description: '构建完成后创建/更新 Release'
+        type: boolean
+        default: true
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: woa-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-11-arm
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 版本号、tag、zip 名在这里统一确定，后面所有步骤只读 outputs。
+      - name: Resolve version and artifact names
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $repoVersion = ([regex]::Match((Get-Content 'shimeji-ee-snow/build.gradle.kts' -Raw),
+            '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+          if (-not $repoVersion) { throw '无法从 shimeji-ee-snow/build.gradle.kts 读取 version' }
+
+          if ($env:EVENT_NAME -eq 'push') {
+            $version = $env:REF_NAME -replace '^v', ''
+            $tag = $env:REF_NAME
+            $prerelease = 'false'
+          }
+          else {
+            $version = if ($env:INPUT_VERSION) { $env:INPUT_VERSION.Trim() } else { $repoVersion }
+            $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG.Trim() } else { "v$version-woa-arm64" }
+            $prerelease = '${{ inputs.prerelease }}'
+          }
+
+          if ($version -notmatch '^\d+(\.\d+){0,2}$') {
+            throw "版本号不合法: '$version'（jpackage 只接受 1 / 1.0 / 1.0.1 这类纯数字形式）"
+          }
+
+          $zip = "ShimejiSnow-v$version-woa-arm64.zip"
+          $top = "ShimejiSnow-v$version-woa-arm64"
+
+          "version=$version"   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag"           | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip=$zip"           | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "top=$top"           | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "version=$version  tag=$tag  zip=$zip  prerelease=$prerelease"
+
+      # 只要 aarch64 的 JDK 21。镜像里若已有可用的就直接用，否则从 Adoptium 拉，
+      # 两条路都用 PE Machine 校验，避免拿到 x64 包（会静默走模拟层）。
+      - name: Install native aarch64 JDK 21
+        id: jdk
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          function Get-PeMachine([string]$path) {
+            $fs = [IO.File]::OpenRead($path)
+            try {
+              $br = New-Object IO.BinaryReader($fs)
+              $fs.Seek(0x3C, 'Begin') | Out-Null
+              $pe = $br.ReadInt32()
+              $fs.Seek($pe + 4, 'Begin') | Out-Null
+              return ('0x{0:X4}' -f $br.ReadUInt16())
+            }
+            finally { $fs.Dispose() }
+          }
+
+          function Test-Jdk21Arm64([string]$home) {
+            if (-not $home) { return $false }
+            $java = Join-Path $home 'bin/java.exe'
+            if (-not (Test-Path $java)) { return $false }
+            if (-not (Test-Path (Join-Path $home 'bin/javac.exe'))) { return $false }
+            if (-not (Test-Path (Join-Path $home 'bin/jpackage.exe'))) { return $false }
+            if ((Get-PeMachine $java) -ne '0xAA64') { return $false }
+            $out = (& $java -version 2>&1 | Out-String)
+            if ($out -notmatch 'version "(\d+)') { return $false }
+            return ([int]$Matches[1] -eq 21)
+          }
+
+          $jdkHome = $null
+          foreach ($candidate in @($env:JAVA_HOME, $env:JAVA_HOME_21_ARM64)) {
+            if (Test-Jdk21Arm64 $candidate) { $jdkHome = $candidate; break }
+          }
+
+          if (-not $jdkHome) {
+            Write-Host '::notice::镜像里没有可用的原生 aarch64 JDK 21，改从 Adoptium 下载'
+            $tmp = Join-Path $env:RUNNER_TEMP 'jdk21-arm64'
+            Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+
+            $url = 'https://api.adoptium.net/v3/binary/latest/21/ga/windows/aarch64/jdk/hotspot/normal/eclipse'
+            $zipPath = Join-Path $tmp 'jdk21.zip'
+            & curl.exe -fsSL --retry 3 --retry-delay 5 -o $zipPath $url
+            if ($LASTEXITCODE -ne 0) { throw "JDK 下载失败: $url" }
+            Write-Host ("下载完成: {0:N1} MB" -f ((Get-Item $zipPath).Length / 1MB))
+
+            $unzip = Join-Path $tmp 'unzipped'
+            Expand-Archive -Path $zipPath -DestinationPath $unzip -Force
+            $jdkHome = (Get-ChildItem $unzip -Directory |
+              Where-Object { Test-Path (Join-Path $_.FullName 'bin/java.exe') } |
+              Select-Object -First 1).FullName
+            if (-not $jdkHome) { throw '解压后的 JDK 目录里找不到 bin/java.exe' }
+            if (-not (Test-Jdk21Arm64 $jdkHome)) { throw '下载到的 JDK 不是原生 aarch64 JDK 21' }
+          }
+
+          $java = Join-Path $jdkHome 'bin/java.exe'
+          "JAVA_HOME=$jdkHome" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          (Join-Path $jdkHome 'bin') | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $env:JAVA_HOME = $jdkHome
+          $env:Path = "$(Join-Path $jdkHome 'bin');$env:Path"
+
+          Write-Host "JAVA_HOME=$jdkHome"
+          Write-Host ("java.exe machine={0}  jpackage={1}" -f (Get-PeMachine $java), (Test-Path (Join-Path $jdkHome 'bin/jpackage.exe')))
+          & $java -version 2>&1 | ForEach-Object { Write-Host $_ }
+
+          "home=$jdkHome" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      # 复刻 build.gradle.kts 的 build：编译四个源码目录 -> 生成 version.properties
+      # -> 解包依赖合成 fat jar。依赖清单写死在这里，但先跟 build.gradle.kts 对账。
+      - name: Build fat jar (javac + jar)
+        shell: pwsh
+        working-directory: shimeji-ee-snow
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = (Get-Location).Path
+
+          # 直接依赖：必须与 build.gradle.kts 的 implementation(...) 完全一致。
+          $direct = @(
+            'net.java.dev.jna:jna:5.19.1',
+            'net.java.dev.jna:jna-platform:5.19.1',
+            'com.formdev:flatlaf:3.7.2',
+            'org.openjdk.nashorn:nashorn-core:15.7',
+            'com.google.code.gson:gson:2.11.0'
+          )
+          # 传递依赖：nashorn-core 15.7 -> asm 7.3.1 全家；gson 2.11.0 -> error_prone_annotations 2.27.0。
+          $transitive = @(
+            'org.ow2.asm:asm:7.3.1',
+            'org.ow2.asm:asm-commons:7.3.1',
+            'org.ow2.asm:asm-util:7.3.1',
+            'org.ow2.asm:asm-analysis:7.3.1',
+            'org.ow2.asm:asm-tree:7.3.1',
+            'com.google.errorprone:error_prone_annotations:2.27.0'
+          )
+
+          $buildText = Get-Content 'build.gradle.kts' -Raw
+          $declared = [regex]::Matches($buildText, 'implementation\("([^"]+)"\)') |
+            ForEach-Object { $_.Groups[1].Value }
+          if (($declared -join ',') -ne ($direct -join ',')) {
+            throw ("build.gradle.kts 的直接依赖和 CI 清单不一致，请同步本 workflow 的 `$direct。`n" +
+                   "  声明: $($declared -join ', ')`n  清单: $($direct -join ', ')")
+          }
+
+          Remove-Item -Recurse -Force 'deps', 'fat', 'stage', 'build' -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path 'deps', 'fat', 'stage', 'build/classes' | Out-Null
+
+          $base = 'https://repo.maven.apache.org/maven2'
+          foreach ($coord in ($direct + $transitive)) {
+            $group, $artifact, $ver = $coord -split ':'
+            $rel = ($group -replace '\.', '/') + "/$artifact/$ver/$artifact-$ver.jar"
+            $out = Join-Path 'deps' "$artifact-$ver.jar"
+            if (-not (Test-Path $out)) {
+              & curl.exe -fsSL --retry 3 --retry-delay 5 -o $out "$base/$rel"
+              if ($LASTEXITCODE -ne 0) { throw "依赖下载失败: $coord" }
+            }
+          }
+          Write-Host "依赖就绪: $((Get-ChildItem deps/*.jar).Count) 个 jar"
+
+          # 源文件用相对路径 + 正斜杠写进 @argfile，避开 Windows 命令行长度上限和反斜杠转义。
+          $sources = Get-ChildItem 'src', 'src_win', 'src_generic', 'src_virtual' -Recurse -Filter *.java |
+            ForEach-Object { $_.FullName.Substring($root.Length + 1).Replace('\', '/') }
+          Write-Host "待编译源文件: $($sources.Count)"
+          $cp = (Get-ChildItem 'deps/*.jar' | ForEach-Object { $_.FullName.Replace('\', '/') }) -join ';'
+          $rsp = @('-cp', "`"$cp`"", '--release', '21', '-encoding', 'UTF-8', '-d', 'build/classes') +
+                 ($sources | ForEach-Object { "`"$_`"" })
+          $rspPath = Join-Path $env:RUNNER_TEMP 'sources.rsp'
+          Set-Content -Path $rspPath -Value $rsp -Encoding utf8
+          & javac "@$rspPath"
+          if ($LASTEXITCODE -ne 0) { throw 'javac 编译失败' }
+
+          Copy-Item 'build/classes/*' -Destination 'fat' -Recurse -Force
+
+          # 复刻 generateVersionProps：Version.java 从 classpath 读这个资源。
+          $verDir = Join-Path $root 'fat/com/group_finity/mascot'
+          New-Item -ItemType Directory -Force -Path $verDir | Out-Null
+          Set-Content -Path (Join-Path $verDir 'version.properties') -Value "version=$env:VERSION" -Encoding utf8
+
+          # 解包全部依赖并入 fat。这里会覆盖同名条目，和 Gradle 的
+          # duplicatesStrategy=EXCLUDE 不同，所以下面把签名/清单/模块描述符/
+          # MR-JAR 版本化目录统统删掉，避免出现两套元数据。
+          Push-Location 'fat'
+          try {
+            Get-ChildItem '../deps/*.jar' | ForEach-Object {
+              & jar xf $_.FullName
+              if ($LASTEXITCODE -ne 0) { throw "解包失败: $($_.Name)" }
+            }
+          }
+          finally { Pop-Location }
+
+          Get-ChildItem 'fat' -Recurse -File |
+            Where-Object { $_.Name -match '\.(SF|DSA|RSA)$' -or $_.Name -in @('module-info.class', 'MANIFEST.MF') } |
+            Remove-Item -Force
+          Remove-Item -Recurse -Force 'fat/META-INF/versions' -ErrorAction SilentlyContinue
+
+          $manifest = Join-Path $env:RUNNER_TEMP 'manifest.mf'
+          @(
+            'Manifest-Version: 1.0',
+            'Main-Class: com.group_finity.mascot.Main',
+            'Class-Path: ./ conf/ img/',
+            ''
+          ) | Set-Content -Path $manifest -Encoding ascii
+
+          & jar cfm 'stage/ShimejiSnow.jar' $manifest -C 'fat' .
+          if ($LASTEXITCODE -ne 0) { throw 'jar 打包失败' }
+          Write-Host ("fat jar: {0:N1} MB" -f ((Get-Item 'stage/ShimejiSnow.jar').Length / 1MB))
+
+          # 复刻 stageApp：资源 + 示例 + 三份许可；排除运行时用户状态文件。
+          Copy-Item 'conf', 'img', 'examples' -Destination 'stage' -Recurse -Force
+          Copy-Item 'licence.txt', 'originallicence.txt' -Destination 'stage' -Force
+          Copy-Item '../LICENSE' -Destination 'stage/LICENSE' -Force
+          $userState = @('settings.properties', 'settings.properties.orig', 'preferences.properties',
+                         'affection.state.json', 'plugins.properties')
+          Get-ChildItem 'stage/conf' -Recurse -File |
+            Where-Object { $userState -contains $_.Name -or $_.Name -like '*.backup' } |
+            Remove-Item -Force
+
+          $png = (Get-ChildItem 'stage/img' -Recurse -Filter *.png | Measure-Object).Count
+          Write-Host "stage 就绪：角色帧 $png 张 PNG"
+
+      # 复刻 packageApp：jpackage app-image，参数与 build.gradle.kts 保持一致，
+      # --add-modules 直接从 build.gradle.kts 里取，避免两处各写一份。
+      - name: Package app-image (jpackage)
+        shell: pwsh
+        working-directory: shimeji-ee-snow
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $buildText = Get-Content 'build.gradle.kts' -Raw
+          $modules = ([regex]::Match($buildText, '--add-modules",\s*"([^"]+)"')).Groups[1].Value
+          if (-not $modules) { throw '没能从 build.gradle.kts 读到 --add-modules' }
+
+          Remove-Item -Recurse -Force 'build/dist' -ErrorAction SilentlyContinue
+          & jpackage --type app-image `
+            --name ShimejiSnow `
+            --app-version $env:VERSION `
+            --icon 'img/icon.ico' `
+            --add-modules $modules `
+            --input 'stage' `
+            --main-jar 'ShimejiSnow.jar' `
+            --main-class 'com.group_finity.mascot.Main' `
+            --java-options '-Xmx512m' `
+            --dest 'build/dist'
+          if ($LASTEXITCODE -ne 0) { throw 'jpackage 失败' }
+
+          $modsDir = 'build/dist/ShimejiSnow/mods'
+          New-Item -ItemType Directory -Force -Path $modsDir | Out-Null
+          Copy-Item 'guide/*' -Destination $modsDir -Recurse -Force
+
+          Write-Host "app-image: $((Get-ChildItem 'build/dist/ShimejiSnow' -Recurse -File | Measure-Object Length -Sum).Sum / 1MB) MB"
+
+      # 不信任「编译成功」：逐个校验 PE 架构、精简运行时的模块、fat jar 内容，
+      # 再用包自带的 runtime 跑一个冒烟程序（Nashorn/ASM/JNA 原生库/Gson/FlatLaf）。
+      - name: Verify architecture and runtime
+        shell: pwsh
+        working-directory: shimeji-ee-snow
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          function Get-PeMachine([string]$path) {
+            $fs = [IO.File]::OpenRead($path)
+            try {
+              $br = New-Object IO.BinaryReader($fs)
+              $fs.Seek(0x3C, 'Begin') | Out-Null
+              $pe = $br.ReadInt32()
+              $fs.Seek($pe + 4, 'Begin') | Out-Null
+              return ('0x{0:X4}' -f $br.ReadUInt16())
+            }
+            finally { $fs.Dispose() }
+          }
+
+          $dist = (Resolve-Path 'build/dist/ShimejiSnow').Path
+
+          # 1) PE 架构：launcher、Java 运行时入口、真正的 JVM 实现。
+          #    对照上游 x64 包，jpackage 会剥掉 runtime/bin/java.exe，所以这里不查它。
+          $targets = @('ShimejiSnow.exe', 'runtime/bin/java.dll', 'runtime/bin/server/jvm.dll')
+          foreach ($rel in $targets) {
+            $path = Join-Path $dist $rel
+            if (-not (Test-Path $path)) { throw "缺少 $rel" }
+            $machine = Get-PeMachine $path
+            Write-Host ("{0,-32} {1}" -f $rel, $machine)
+            if ($machine -ne '0xAA64') { throw "$rel 不是 ARM64（$machine），可能落到了 x64 模拟层" }
+          }
+
+          # 2) 精简运行时里真的包含脚本/JNA 需要的模块（jlink 生成的 release 文件里查）。
+          $modules = ([regex]::Match((Get-Content 'build.gradle.kts' -Raw), '--add-modules",\s*"([^"]+)"')).Groups[1].Value -split ','
+          $releaseText = Get-Content (Join-Path $dist 'runtime/release') -Raw
+          $present = ([regex]::Match($releaseText, 'MODULES="([^"]+)"')).Groups[1].Value -split '\s+'
+          $missing = $modules | Where-Object { $present -notcontains $_ }
+          if ($missing) { throw "精简运行时缺少模块: $($missing -join ', ')" }
+          Write-Host "runtime 模块齐全: $($modules -join ', ')"
+
+          # 3) fat jar 内容：ARM64 原生库、脚本引擎 SPI、版本戳。
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $jarPath = Join-Path $dist 'app/ShimejiSnow.jar'
+          $zip = [IO.Compression.ZipFile]::OpenRead($jarPath)
+          try {
+            $names = $zip.Entries.FullName
+            foreach ($entry in @(
+              'com/sun/jna/win32-aarch64/jnidispatch.dll',
+              'com/formdev/flatlaf/natives/flatlaf-windows-arm64.dll',
+              'META-INF/services/javax.script.ScriptEngineFactory',
+              'com/group_finity/mascot/version.properties'
+            )) {
+              if ($names -notcontains $entry) { throw "fat jar 缺少 $entry" }
+            }
+            $reader = New-Object IO.StreamReader($zip.GetEntry('com/group_finity/mascot/version.properties').Open())
+            try { $props = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            if ($props -notmatch "version=$([regex]::Escape($env:VERSION))") {
+              throw "version.properties 内容不符: $props"
+            }
+          }
+          finally { $zip.Dispose() }
+
+          # 4) 发行目录完整性。对照上游 x64 包：jpackage 会额外生成 .jpackage.xml 和
+          #    <name>.cfg（里面有 mainclass 与 app-version），缺了说明打包不完整。
+          foreach ($rel in @('app/ShimejiSnow.jar', 'app/ShimejiSnow.cfg', 'app/.jpackage.xml',
+                             'app/LICENSE', 'app/licence.txt', 'app/originallicence.txt',
+                             'app/conf/actions.xml', 'mods')) {
+            if (-not (Test-Path (Join-Path $dist $rel))) { throw "发行包缺少 $rel" }
+          }
+          $cfgText = Get-Content (Join-Path $dist 'app/ShimejiSnow.cfg') -Raw
+          if ($cfgText -notmatch 'app\.mainclass=com\.group_finity\.mascot\.Main') { throw 'ShimejiSnow.cfg 里的 mainclass 不对' }
+          if ($cfgText -notmatch "jpackage\.app-version=$([regex]::Escape($env:VERSION))") { throw 'ShimejiSnow.cfg 里的版本号不对' }
+          $png = (Get-ChildItem (Join-Path $dist 'app/img') -Recurse -Filter *.png | Measure-Object).Count
+          if ($png -lt 500) { throw "角色帧数量异常: $png" }
+          Write-Host "发行目录校验通过：$png 张角色 PNG"
+
+          # 5) 用包里自带的 runtime 真跑一遍，验证「没装 Java 也能跑」这条核心承诺。
+          $probeDir = Join-Path $env:RUNNER_TEMP 'smoke'
+          Remove-Item -Recurse -Force $probeDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+          $probe = @'
+          import javax.script.ScriptEngine;
+          import javax.script.ScriptEngineManager;
+
+          public class Smoke {
+              public static void main(String[] args) throws Exception {
+                  String arch = System.getProperty("os.arch");
+                  if (!"aarch64".equals(arch)) throw new IllegalStateException("os.arch=" + arch);
+                  Class.forName("com.formdev.flatlaf.FlatLightLaf");
+                  new com.google.gson.Gson().toJson(java.util.Map.of("ok", true));
+                  ScriptEngine engine = new ScriptEngineManager().getEngineByName("nashorn");
+                  if (engine == null) throw new IllegalStateException("nashorn 引擎不可用");
+                  Object result = engine.eval("1+1");
+                  if (!Integer.valueOf(2).equals(result)) throw new IllegalStateException("nashorn 求值异常: " + result);
+                  com.sun.jna.NativeLibrary lib = com.sun.jna.NativeLibrary.getInstance("user32");
+                  System.out.println("SMOKE OK arch=" + arch + " jna=" + lib.getName());
+              }
+          }
+          '@
+          Set-Content -Path (Join-Path $probeDir 'Smoke.java') -Value $probe -Encoding utf8
+          & javac -cp (Join-Path $dist 'app/ShimejiSnow.jar') -d $probeDir (Join-Path $probeDir 'Smoke.java')
+          if ($LASTEXITCODE -ne 0) { throw '冒烟程序编译失败' }
+
+          # jpackage 的 app-image 会剥掉 runtime/bin/java.exe，没法直接用它跑命令。
+          # 为了真实验证「裁剪后的 runtime 够用」，临时把构建 JDK 的 java.exe 拷进
+          # 包里（它按自身位置找同目录的 bin/server/jvm.dll），跑完再删掉，保证
+          # 最终 zip 的结构与上游 x64 包一致。
+          $javaExe = Join-Path $dist 'runtime/bin/java.exe'
+          $injected = $false
+          if (-not (Test-Path $javaExe)) {
+            Copy-Item (Join-Path $env:JAVA_HOME 'bin/java.exe') -Destination $javaExe
+            $injected = $true
+          }
+          try {
+            & $javaExe -Djava.awt.headless=true -cp "$probeDir;$(Join-Path $dist 'app/ShimejiSnow.jar')" Smoke
+            if ($LASTEXITCODE -ne 0) { throw '冒烟测试失败' }
+          }
+          finally {
+            if ($injected) {
+              Remove-Item -Force $javaExe
+              Write-Host '已移除临时注入的 java.exe，发行包结构与上游 x64 包一致'
+            }
+          }
+
+      - name: Zip and checksum
+        id: pack
+        shell: pwsh
+        working-directory: shimeji-ee-snow
+        env:
+          ZIP: ${{ steps.meta.outputs.zip }}
+          TOP: ${{ steps.meta.outputs.top }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zipPath = Join-Path $env:GITHUB_WORKSPACE $env:ZIP
+          $srcRoot = (Resolve-Path 'build/dist/ShimejiSnow').Path
+          Remove-Item -Force $zipPath -ErrorAction SilentlyContinue
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $fs = [IO.File]::Open($zipPath, [IO.FileMode]::Create)
+          $archive = New-Object IO.Compression.ZipArchive($fs, [IO.Compression.ZipArchiveMode]::Create)
+          try {
+            foreach ($file in (Get-ChildItem -LiteralPath $srcRoot -Recurse -File)) {
+              $rel = $file.FullName.Substring($srcRoot.Length + 1).Replace('\', '/')
+              $entry = $archive.CreateEntry("$env:TOP/$rel", [IO.Compression.CompressionLevel]::Optimal)
+              $out = $entry.Open()
+              $in = [IO.File]::OpenRead($file.FullName)
+              try { $in.CopyTo($out) } finally { $in.Dispose(); $out.Dispose() }
+            }
+          }
+          finally { $archive.Dispose(); $fs.Dispose() }
+
+          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path (Join-Path $env:GITHUB_WORKSPACE 'SHA256SUMS.txt') `
+            -Value "$hash  $env:ZIP" -Encoding utf8
+
+          $size = (Get-Item $zipPath).Length
+          Write-Host ("zip={0}  {1:N1} MB  sha256={2}" -f $zipPath, ($size / 1MB), $hash)
+          "zip=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "size=$size"   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShimejiSnow-woa-arm64-${{ steps.meta.outputs.version }}
+          path: |
+            ${{ steps.pack.outputs.zip }}
+            ${{ github.workspace }}/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' || inputs.publish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Shimeji Snow ${{ steps.meta.outputs.version }} · Windows on ARM64
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: false
+          files: |
+            ${{ steps.pack.outputs.zip }}
+            ${{ github.workspace }}/SHA256SUMS.txt
+          body: |
+            ## Shimeji Snow ${{ steps.meta.outputs.version }} — Windows on ARM64 免 Java 包
+
+            在 GitHub 托管的 `windows-11-arm` 原生 runner 上，用 aarch64 JDK 21 构建；解压即用，不需要另装 JDK 或 JRE。
+
+            ```
+            ShimejiSnow-v${{ steps.meta.outputs.version }}-woa-arm64/
+            ├── ShimejiSnow.exe
+            ├── app/       # fat jar、conf、img、examples、三份许可证
+            ├── runtime/   # 精简 aarch64 Java 运行时
+            └── mods/      # 中英文 Mod 指南
+            ```
+
+            - **架构校验**：CI 已确认 `ShimejiSnow.exe`、`runtime/bin/java.dll`、`runtime/bin/server/jvm.dll` 的 PE Machine 均为 `0xAA64`，并用包内 runtime 实际跑过 Nashorn / ASM / JNA 原生库 / Gson / FlatLaf 的冒烟程序。
+            - **用法**：整包解压到有写权限的目录，双击 `ShimejiSnow.exe`；不要只复制 EXE。
+            - **校验**：`Get-FileHash <zip> -Algorithm SHA256` 与 `SHA256SUMS.txt` 比对。
+            - **范围**：仅适用于 Windows 11 on ARM（Snapdragon X / 8cx 等 aarch64 设备）。CI 只保证构建、打包、架构与类加载正确；透明窗口、多显示器、高 DPI、全局热键、开机自启仍需真机验收。
+            - **许可**：Snow 部分为 BSD-3-Clause，上游与原始项目声明随包保留在 `app/`；角色形象与商标的授权不在代码许可证范围内。
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

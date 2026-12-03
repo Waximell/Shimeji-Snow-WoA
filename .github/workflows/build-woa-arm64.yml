@@ -116,12 +116,12 @@ jobs:
             finally { $fs.Dispose() }
           }
 
-          function Test-Jdk21Arm64([string]$home) {
-            if (-not $home) { return $false }
-            $java = Join-Path $home 'bin/java.exe'
+          function Test-Jdk21Arm64([string]$jdkPath) {
+            if (-not $jdkPath) { return $false }
+            $java = Join-Path $jdkPath 'bin/java.exe'
             if (-not (Test-Path $java)) { return $false }
-            if (-not (Test-Path (Join-Path $home 'bin/javac.exe'))) { return $false }
-            if (-not (Test-Path (Join-Path $home 'bin/jpackage.exe'))) { return $false }
+            if (-not (Test-Path (Join-Path $jdkPath 'bin/javac.exe'))) { return $false }
+            if (-not (Test-Path (Join-Path $jdkPath 'bin/jpackage.exe'))) { return $false }
             if ((Get-PeMachine $java) -ne '0xAA64') { return $false }
             $out = (& $java -version 2>&1 | Out-String)
             if ($out -notmatch 'version "(\d+)') { return $false }

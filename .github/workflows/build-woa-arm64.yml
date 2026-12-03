@@ -52,7 +52,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.resolve.outputs.version }}
-      build_version: ${{ steps.resolve.outputs.build_version }}
       msix_version: ${{ steps.resolve.outputs.msix_version }}
       tag: ${{ steps.resolve.outputs.tag }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
@@ -95,19 +94,6 @@ jobs:
           catch { Write-Host "::warning::查询上游 release 失败：$($_.Exception.Message)" }
           Write-Host "upstream tag=$upstreamTag  x64=$x64Name"
 
-          # 上游 main 的提交数：用 commits 接口的 Link 头里 last page 反推，
-          # 避免为了数提交去拉整个仓库历史。
-          $commitCount = 0
-          try {
-            $resp = gh api 'repos/SpRiseChen/Shimeji-Snow/commits?per_page=1' -i 2>$null
-            if ($LASTEXITCODE -eq 0 -and $resp) {
-              $linkLine = ($resp | Where-Object { $_ -match '^link:' }) -join ' '
-              if ($linkLine -match '[?&]page=(\d+)>;\s*rel="last"') { $commitCount = [int]$Matches[1] }
-              else { $commitCount = 1 }
-            }
-          }
-          catch { Write-Host "::warning::取上游提交数失败：$($_.Exception.Message)" }
-
           if ($env:EVENT_NAME -eq 'push') {
             $version = $env:REF_NAME -replace '^v', ''
             $tag = $env:REF_NAME
@@ -131,10 +117,8 @@ jobs:
 
           if (-not $x64Url) { throw '拿不到上游 release 的 windows-x64.zip，无法打 x64 MSIX' }
 
-          $buildVersion = if ($commitCount -gt 0) { "$version+$commitCount" } else { $version }
           $zip = "ShimejiSnow-v$version-woa-arm64.zip"
           "version=$version"           | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "build_version=$buildVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "msix_version=$msixVersion"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=$tag"                   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "prerelease=$prerelease"     | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -837,7 +821,7 @@ jobs:
             $inner = $bz.Entries.FullName | Where-Object { $_ -like '*.msix' }
             if ($inner.Count -ne 2) { throw "bundle 里应有 2 个 msix，实际 $($inner.Count)" }
             Write-Host "bundle 内含: $($inner -join ', ')"
-            if ($bz.Entries.FullName -notcontains 'AppxBundleManifest.xml') { throw 'bundle 缺少 AppxBundleManifest.xml' }
+            if ($bz.Entries.FullName -notcontains 'AppxMetadata/AppxBundleManifest.xml') { throw 'bundle 缺少 AppxMetadata/AppxBundleManifest.xml' }
           }
           finally { $bz.Dispose() }
 
@@ -869,12 +853,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
-          name: Shimeji Snow ${{ needs.meta.outputs.build_version }} · Windows ARM64 / x64
+          name: Shimeji Snow ${{ needs.meta.outputs.version }} · Windows ARM64 / x64
           prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
           generate_release_notes: false
           files: out/*
           body: |
-            此分发随上游 main 编译，为 ${{ needs.meta.outputs.build_version }}
+            此分发随上游 main 编译，为 ${{ needs.meta.outputs.version }}
 
             本仓库未对项目源码做调整，仅添加打包并运行了打包 ARM64 便携包与 MSIX 的 workflow
 

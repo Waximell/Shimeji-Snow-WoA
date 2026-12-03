@@ -1,31 +1,27 @@
-name: Build Windows on ARM64 app-image
+name: Build Windows packages (ARM64 app-image + MSIX bundle)
 
-# 在 GitHub 托管的 Windows 11 ARM64 runner（windows-11-arm）上，用原生 aarch64
-# JDK 21 直接走 javac -> jar -> jpackage，产出「解压即用、不需要另装 Java」的
-# app-image 压缩包。
+# 三件事：
+#   1. 在 windows-11-arm 上编译 AppImageSnow 的 ARM64 app-image，出 zip；
+#   2. 在 x64 runner 上取上游最新 release 的 windows-x64 包，与上一步的 ARM64 包
+#      分别打成 MSIX，再合成 .msixbundle，用密钥签名；
+#   3. 一次性发 Release：ARM64 zip + x64/ARM64 两个 MSIX + 一个 bundle + SHA256。
 #
-# 为什么不用项目自带的 Gradle：
-#   1. Gradle 直到 9.2.0（2025-10-29）才支持在 Windows ARM64 上运行；仓库里的
-#      8.14.3 Wrapper 在 ARM64 上会因 native-platform 没有 win32-aarch64 而失败
-#      （典型报错 "WindowsRegistry is not supported on this operating system"）。
-#   2. Gradle 9.2 + JDK 21 aarch64 的组合存在挂起风险（JDK-8371740：
-#      LinkedTransferQueue.poll() 竞态，JDK 26 才修），需要额外再拉一个 JDK 17/25
-#      来跑 Gradle 本身。
-#   因此这里绕开整条 Gradle 链路，只用 JDK 自带工具复刻 build.gradle.kts 里的
-#   build + stageApp + packageApp 三步。依赖坐标、--add-modules 等都在运行时从
-#   build.gradle.kts 读取/校验，上游若改动会在 CI 里直接失败，而不是静默漂移。
+# 版本号优先级：手动输入 > 上游最新 release tag > shimeji-ee-snow/build.gradle.kts。
 #
-# 前提：windows-11-arm 这个 label 只对公开仓库开放（私有仓库用了会直接失败）。
+# 签名密钥（仓库 Settings → Secrets and variables → Actions）：
+#   MSIX_PFX_BASE64   —— .pfx 的 Base64
+#   MSIX_PFX_PASSWORD —— .pfx 的密码
+# 证书 Subject 会从 pfx 里读出来写进 AppxManifest，避免 Publisher 对不上。
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: '版本号 x.y.z；留空则读 shimeji-ee-snow/build.gradle.kts 里的 version'
+        description: '版本号 x.y.z；留空则取上游最新 release tag，再退回 build.gradle.kts'
         required: false
         default: ''
       release_tag:
-        description: 'Release tag；留空则 v<version>-woa-arm64'
+        description: 'Release tag；留空则 v<version>'
         required: false
         default: ''
       prerelease:
@@ -36,6 +32,10 @@ on:
         description: '构建完成后创建/更新 Release'
         type: boolean
         default: true
+      sign:
+        description: '给 MSIX / bundle 签名（需要配置 pfx 两个 secret）'
+        type: boolean
+        default: true
   push:
     tags: ['v*']
 
@@ -43,23 +43,30 @@ permissions:
   contents: write
 
 concurrency:
-  group: woa-arm64-${{ github.ref }}
+  group: windows-packages-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build:
-    runs-on: windows-11-arm
-    timeout-minutes: 40
-
+  # 版本号、tag、上游 x64 包地址都在这里定下来，后面两个 job 只读 outputs。
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      msix_version: ${{ steps.resolve.outputs.msix_version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      zip: ${{ steps.resolve.outputs.zip }}
+      x64_url: ${{ steps.resolve.outputs.x64_url }}
+      x64_name: ${{ steps.resolve.outputs.x64_name }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # 版本号、tag、zip 名在这里统一确定，后面所有步骤只读 outputs。
-      - name: Resolve version and artifact names
-        id: meta
+      - name: Resolve version, tag and upstream x64 asset
+        id: resolve
         shell: pwsh
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
@@ -69,7 +76,23 @@ jobs:
 
           $repoVersion = ([regex]::Match((Get-Content 'shimeji-ee-snow/build.gradle.kts' -Raw),
             '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
-          if (-not $repoVersion) { throw '无法从 shimeji-ee-snow/build.gradle.kts 读取 version' }
+          if (-not $repoVersion) { throw '无法从 build.gradle.kts 读取 version' }
+
+          # 上游最新 release：既用来兜底版本号，也用来取 x64 的现成发行包。
+          $upstreamTag = ''
+          $x64Url = ''
+          $x64Name = ''
+          try {
+            $raw = gh api repos/SpRiseChen/Shimeji-Snow/releases/latest 2>$null
+            if ($LASTEXITCODE -eq 0 -and $raw) {
+              $rel = $raw | ConvertFrom-Json
+              $upstreamTag = $rel.tag_name
+              $asset = $rel.assets | Where-Object { $_.name -like '*windows-x64.zip' } | Select-Object -First 1
+              if ($asset) { $x64Url = $asset.browser_download_url; $x64Name = $asset.name }
+            }
+          }
+          catch { Write-Host "::warning::查询上游 release 失败：$($_.Exception.Message)" }
+          Write-Host "upstream tag=$upstreamTag  x64=$x64Name"
 
           if ($env:EVENT_NAME -eq 'push') {
             $version = $env:REF_NAME -replace '^v', ''
@@ -77,24 +100,41 @@ jobs:
             $prerelease = 'false'
           }
           else {
-            $version = if ($env:INPUT_VERSION) { $env:INPUT_VERSION.Trim() } else { $repoVersion }
-            $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG.Trim() } else { "v$version-woa-arm64" }
+            if ($env:INPUT_VERSION) { $version = $env:INPUT_VERSION.Trim() }
+            elseif ($upstreamTag) { $version = $upstreamTag -replace '^v', '' }
+            else { $version = $repoVersion }
+            $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG.Trim() } else { "v$version" }
             $prerelease = '${{ inputs.prerelease }}'
           }
 
           if ($version -notmatch '^\d+(\.\d+){0,2}$') {
-            throw "版本号不合法: '$version'（jpackage 只接受 1 / 1.0 / 1.0.1 这类纯数字形式）"
+            throw "版本号不合法: '$version'（只接受 1 / 1.0 / 1.0.1 这类纯数字形式）"
           }
+          # MSIX 的 Identity Version 必须是四段：1.1.0 -> 1.1.0.0
+          $parts = $version.Split('.')
+          while ($parts.Count -lt 4) { $parts += '0' }
+          $msixVersion = $parts -join '.'
+
+          if (-not $x64Url) { throw '拿不到上游 release 的 windows-x64.zip，无法打 x64 MSIX' }
 
           $zip = "ShimejiSnow-v$version-woa-arm64.zip"
-          $top = "ShimejiSnow-v$version-woa-arm64"
+          "version=$version"           | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "msix_version=$msixVersion"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag"                   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$prerelease"     | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip=$zip"                   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "x64_url=$x64Url"            | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "x64_name=$x64Name"          | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "version=$version  msix=$msixVersion  tag=$tag  zip=$zip"
 
-          "version=$version"   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "tag=$tag"           | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "zip=$zip"           | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "top=$top"           | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "version=$version  tag=$tag  zip=$zip  prerelease=$prerelease"
+  # ---------------------------------------------------------------- ARM64 包
+  arm64:
+    needs: meta
+    runs-on: windows-11-arm
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
       # 只要 aarch64 的 JDK 21。镜像里若已有可用的就直接用，否则从 Adoptium 拉，
       # 两条路都用 PE Machine 校验，避免拿到 x64 包（会静默走模拟层）。
@@ -172,12 +212,11 @@ jobs:
         shell: pwsh
         working-directory: shimeji-ee-snow
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
           $root = (Get-Location).Path
 
-          # 直接依赖：必须与 build.gradle.kts 的 implementation(...) 完全一致。
           $direct = @(
             'net.java.dev.jna:jna:5.19.1',
             'net.java.dev.jna:jna-platform:5.19.1',
@@ -185,7 +224,6 @@ jobs:
             'org.openjdk.nashorn:nashorn-core:15.7',
             'com.google.code.gson:gson:2.11.0'
           )
-          # 传递依赖：nashorn-core 15.7 -> asm 7.3.1 全家；gson 2.11.0 -> error_prone_annotations 2.27.0。
           $transitive = @(
             'org.ow2.asm:asm:7.3.1',
             'org.ow2.asm:asm-commons:7.3.1',
@@ -218,7 +256,6 @@ jobs:
           }
           Write-Host "依赖就绪: $((Get-ChildItem deps/*.jar).Count) 个 jar"
 
-          # 源文件用相对路径 + 正斜杠写进 @argfile，避开 Windows 命令行长度上限和反斜杠转义。
           $sources = Get-ChildItem 'src', 'src_win', 'src_generic', 'src_virtual' -Recurse -Filter *.java |
             ForEach-Object { $_.FullName.Substring($root.Length + 1).Replace('\', '/') }
           Write-Host "待编译源文件: $($sources.Count)"
@@ -232,14 +269,10 @@ jobs:
 
           Copy-Item 'build/classes/*' -Destination 'fat' -Recurse -Force
 
-          # 复刻 generateVersionProps：Version.java 从 classpath 读这个资源。
           $verDir = Join-Path $root 'fat/com/group_finity/mascot'
           New-Item -ItemType Directory -Force -Path $verDir | Out-Null
           Set-Content -Path (Join-Path $verDir 'version.properties') -Value "version=$env:VERSION" -Encoding utf8
 
-          # 解包全部依赖并入 fat。这里会覆盖同名条目，和 Gradle 的
-          # duplicatesStrategy=EXCLUDE 不同，所以下面把签名/清单/模块描述符/
-          # MR-JAR 版本化目录统统删掉，避免出现两套元数据。
           Push-Location 'fat'
           try {
             Get-ChildItem '../deps/*.jar' | ForEach-Object {
@@ -266,7 +299,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'jar 打包失败' }
           Write-Host ("fat jar: {0:N1} MB" -f ((Get-Item 'stage/ShimejiSnow.jar').Length / 1MB))
 
-          # 复刻 stageApp：资源 + 示例 + 三份许可；排除运行时用户状态文件。
           Copy-Item 'conf', 'img', 'examples' -Destination 'stage' -Recurse -Force
           Copy-Item 'licence.txt', 'originallicence.txt' -Destination 'stage' -Force
           Copy-Item '../LICENSE' -Destination 'stage/LICENSE' -Force
@@ -279,13 +311,11 @@ jobs:
           $png = (Get-ChildItem 'stage/img' -Recurse -Filter *.png | Measure-Object).Count
           Write-Host "stage 就绪：角色帧 $png 张 PNG"
 
-      # 复刻 packageApp：jpackage app-image，参数与 build.gradle.kts 保持一致，
-      # --add-modules 直接从 build.gradle.kts 里取，避免两处各写一份。
       - name: Package app-image (jpackage)
         shell: pwsh
         working-directory: shimeji-ee-snow
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
 
@@ -312,13 +342,11 @@ jobs:
 
           Write-Host "app-image: $((Get-ChildItem 'build/dist/ShimejiSnow' -Recurse -File | Measure-Object Length -Sum).Sum / 1MB) MB"
 
-      # 不信任「编译成功」：逐个校验 PE 架构、精简运行时的模块、fat jar 内容，
-      # 再用包自带的 runtime 跑一个冒烟程序（Nashorn/ASM/JNA 原生库/Gson/FlatLaf）。
       - name: Verify architecture and runtime
         shell: pwsh
         working-directory: shimeji-ee-snow
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
 
@@ -336,8 +364,6 @@ jobs:
 
           $dist = (Resolve-Path 'build/dist/ShimejiSnow').Path
 
-          # 1) PE 架构：launcher、Java 运行时入口、真正的 JVM 实现。
-          #    对照上游 x64 包，jpackage 会剥掉 runtime/bin/java.exe，所以这里不查它。
           $targets = @('ShimejiSnow.exe', 'runtime/bin/java.dll', 'runtime/bin/server/jvm.dll')
           foreach ($rel in $targets) {
             $path = Join-Path $dist $rel
@@ -347,7 +373,6 @@ jobs:
             if ($machine -ne '0xAA64') { throw "$rel 不是 ARM64（$machine），可能落到了 x64 模拟层" }
           }
 
-          # 2) 精简运行时里真的包含脚本/JNA 需要的模块（jlink 生成的 release 文件里查）。
           $modules = ([regex]::Match((Get-Content 'build.gradle.kts' -Raw), '--add-modules",\s*"([^"]+)"')).Groups[1].Value -split ','
           $releaseText = Get-Content (Join-Path $dist 'runtime/release') -Raw
           $present = ([regex]::Match($releaseText, 'MODULES="([^"]+)"')).Groups[1].Value -split '\s+'
@@ -355,7 +380,6 @@ jobs:
           if ($missing) { throw "精简运行时缺少模块: $($missing -join ', ')" }
           Write-Host "runtime 模块齐全: $($modules -join ', ')"
 
-          # 3) fat jar 内容：ARM64 原生库、脚本引擎 SPI、版本戳。
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $jarPath = Join-Path $dist 'app/ShimejiSnow.jar'
           $zip = [IO.Compression.ZipFile]::OpenRead($jarPath)
@@ -377,8 +401,6 @@ jobs:
           }
           finally { $zip.Dispose() }
 
-          # 4) 发行目录完整性。对照上游 x64 包：jpackage 会额外生成 .jpackage.xml 和
-          #    <name>.cfg（里面有 mainclass 与 app-version），缺了说明打包不完整。
           foreach ($rel in @('app/ShimejiSnow.jar', 'app/ShimejiSnow.cfg', 'app/.jpackage.xml',
                              'app/LICENSE', 'app/licence.txt', 'app/originallicence.txt',
                              'app/conf/actions.xml', 'mods')) {
@@ -387,11 +409,13 @@ jobs:
           $cfgText = Get-Content (Join-Path $dist 'app/ShimejiSnow.cfg') -Raw
           if ($cfgText -notmatch 'app\.mainclass=com\.group_finity\.mascot\.Main') { throw 'ShimejiSnow.cfg 里的 mainclass 不对' }
           if ($cfgText -notmatch "jpackage\.app-version=$([regex]::Escape($env:VERSION))") { throw 'ShimejiSnow.cfg 里的版本号不对' }
+
           $png = (Get-ChildItem (Join-Path $dist 'app/img') -Recurse -Filter *.png | Measure-Object).Count
           if ($png -lt 500) { throw "角色帧数量异常: $png" }
           Write-Host "发行目录校验通过：$png 张角色 PNG"
 
-          # 5) 用包里自带的 runtime 真跑一遍，验证「没装 Java 也能跑」这条核心承诺。
+          # jpackage 会剥掉 runtime/bin/java.exe；临时把构建 JDK 的 java.exe 拷进去跑冒烟，
+          # 跑完删掉，保证最终包结构与上游 x64 包一致。
           $probeDir = Join-Path $env:RUNNER_TEMP 'smoke'
           Remove-Item -Recurse -Force $probeDir -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
@@ -418,10 +442,6 @@ jobs:
           & javac -cp (Join-Path $dist 'app/ShimejiSnow.jar') -d $probeDir (Join-Path $probeDir 'Smoke.java')
           if ($LASTEXITCODE -ne 0) { throw '冒烟程序编译失败' }
 
-          # jpackage 的 app-image 会剥掉 runtime/bin/java.exe，没法直接用它跑命令。
-          # 为了真实验证「裁剪后的 runtime 够用」，临时把构建 JDK 的 java.exe 拷进
-          # 包里（它按自身位置找同目录的 bin/server/jvm.dll），跑完再删掉，保证
-          # 最终 zip 的结构与上游 x64 包一致。
           $javaExe = Join-Path $dist 'runtime/bin/java.exe'
           $injected = $false
           if (-not (Test-Path $javaExe)) {
@@ -439,16 +459,17 @@ jobs:
             }
           }
 
-      - name: Zip and checksum
+      - name: Zip ARM64 app-image
         id: pack
         shell: pwsh
         working-directory: shimeji-ee-snow
         env:
-          ZIP: ${{ steps.meta.outputs.zip }}
-          TOP: ${{ steps.meta.outputs.top }}
+          ZIP: ${{ needs.meta.outputs.zip }}
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
           $zipPath = Join-Path $env:GITHUB_WORKSPACE $env:ZIP
+          $top = "ShimejiSnow-v$($env:VERSION)-woa-arm64"
           $srcRoot = (Resolve-Path 'build/dist/ShimejiSnow').Path
           Remove-Item -Force $zipPath -ErrorAction SilentlyContinue
 
@@ -458,7 +479,7 @@ jobs:
           try {
             foreach ($file in (Get-ChildItem -LiteralPath $srcRoot -Recurse -File)) {
               $rel = $file.FullName.Substring($srcRoot.Length + 1).Replace('\', '/')
-              $entry = $archive.CreateEntry("$env:TOP/$rel", [IO.Compression.CompressionLevel]::Optimal)
+              $entry = $archive.CreateEntry("$top/$rel", [IO.Compression.CompressionLevel]::Optimal)
               $out = $entry.Open()
               $in = [IO.File]::OpenRead($file.FullName)
               try { $in.CopyTo($out) } finally { $in.Dispose(); $out.Dispose() }
@@ -466,23 +487,364 @@ jobs:
           }
           finally { $archive.Dispose(); $fs.Dispose() }
 
-          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
-          Set-Content -Path (Join-Path $env:GITHUB_WORKSPACE 'SHA256SUMS.txt') `
-            -Value "$hash  $env:ZIP" -Encoding utf8
-
           $size = (Get-Item $zipPath).Length
-          Write-Host ("zip={0}  {1:N1} MB  sha256={2}" -f $zipPath, ($size / 1MB), $hash)
+          Write-Host ("zip={0}  {1:N1} MB" -f $zipPath, ($size / 1MB))
           "zip=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "size=$size"   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Upload build artifact
+      - name: Upload ARM64 zip
         uses: actions/upload-artifact@v4
         with:
-          name: ShimejiSnow-woa-arm64-${{ steps.meta.outputs.version }}
-          path: |
-            ${{ steps.pack.outputs.zip }}
-            ${{ github.workspace }}/SHA256SUMS.txt
+          name: arm64-zip
+          path: ${{ steps.pack.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 30
+
+  # ------------------------------------------------------------- MSIX + 发版
+  msix:
+    needs: [meta, arm64]
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      MSIX_VERSION: ${{ needs.meta.outputs.msix_version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download ARM64 zip
+        uses: actions/download-artifact@v4
+        with:
+          name: arm64-zip
+          path: in-arm64
+
+      - name: Extract ARM64 zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Get-ChildItem 'in-arm64' -Filter *.zip | Select-Object -First 1
+          if (-not $zip) { throw '没有下载到 ARM64 zip' }
+          Expand-Archive -Path $zip.FullName -DestinationPath 'in-arm64\unzipped' -Force
+          Write-Host "ARM64 包已解压：$($zip.Name)"
+
+      # 上游 x64 包直接用官方 release，保证与上游逐字节一致的 x64 内容。
+      - name: Download upstream x64 package
+        shell: pwsh
+        env:
+          X64_URL: ${{ needs.meta.outputs.x64_url }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'in-x64' | Out-Null
+          $out = Join-Path 'in-x64' 'x64.zip'
+          & curl.exe -fsSL --retry 3 --retry-delay 5 -o $out $env:X64_URL
+          if ($LASTEXITCODE -ne 0) { throw "下载上游 x64 包失败: $($env:X64_URL)" }
+          Write-Host ("x64 包: {0:N1} MB" -f ((Get-Item $out).Length / 1MB))
+          Expand-Archive -Path $out -DestinationPath 'in-x64\unzipped' -Force
+
+      - name: Prepare signing certificate
+        id: cert
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.MSIX_PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.MSIX_PFX_PASSWORD }}
+          SIGN: ${{ inputs.sign }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sign = if ('${{ github.event_name }}' -eq 'push') { $true } else { $env:SIGN -eq 'true' }
+          if (-not $sign) {
+            Write-Host '::notice::sign=false，跳过签名（产物只能在开发者模式下安装）'
+            "publisher=CN=Waximell, C=CN" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "pfx=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            return
+          }
+          if (-not $env:PFX_B64) { throw '缺少 secret MSIX_PFX_BASE64' }
+          if (-not $env:PFX_PASSWORD) { throw '缺少 secret MSIX_PFX_PASSWORD' }
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'msix-sign.pfx'
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:PFX_B64))
+          $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+            $pfxPath, $env:PFX_PASSWORD,
+            [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet)
+          Write-Host "证书 Subject=$($cert.Subject)  有效期至 $($cert.NotAfter.ToString('yyyy-MM-dd'))  Thumbprint=$($cert.Thumbprint)"
+          "publisher=$($cert.Subject)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "pfx=$pfxPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      # 图标三组（普通 / altform-unplated / altform-lightunplated）+ resources.pri，
+      # 否则任务栏和开始菜单拿不到图标。图标一律 100% 铺满画布，不做额外留白。
+      - name: Build icons, manifests, MSIX and bundle
+        shell: pwsh
+        env:
+          PUBLISHER: ${{ steps.cert.outputs.publisher }}
+          PFX: ${{ steps.cert.outputs.pfx }}
+          PFX_PASSWORD: ${{ secrets.MSIX_PFX_PASSWORD }}
+          SIGN: ${{ inputs.sign }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Drawing
+
+          function Find-SdkTool([string]$name) {
+            $cmd = Get-Command $name -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            foreach ($root in @("${env:ProgramFiles(x86)}\Windows Kits\10\bin", "$env:ProgramFiles\Windows Kits\10\bin")) {
+              if (-not (Test-Path $root)) { continue }
+              $hit = Get-ChildItem $root -Recurse -Filter $name -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+              if ($hit) { return $hit.FullName }
+            }
+            throw "找不到 $name，Windows SDK 是否可用？"
+          }
+          $makeappx = Find-SdkTool 'makeappx.exe'
+          $makepri  = Find-SdkTool 'makepri.exe'
+          $signtool = Find-SdkTool 'signtool.exe'
+          Write-Host "makeappx=$makeappx`nmakepri=$makepri`nsigntool=$signtool"
+
+          $iconSrc = [System.Drawing.Image]::FromFile((Resolve-Path 'shimeji-ee-snow/img/icon.png'))
+          function Save-Png([System.Drawing.Image]$img, [int]$w, [int]$h, [string]$path) {
+            $bmp = New-Object System.Drawing.Bitmap($w, $h)
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            try {
+              $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+              $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+              $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+              $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+              $g.Clear([System.Drawing.Color]::Transparent)
+              $g.DrawImage($img, 0, 0, $w, $h)
+            }
+            finally { $g.Dispose() }
+            $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+            $bmp.Dispose()
+          }
+          function Initialize-Assets([string]$assets) {
+            New-Item -ItemType Directory -Force -Path $assets | Out-Null
+            Save-Png $iconSrc 50 50  (Join-Path $assets 'StoreLogo.png')
+            Save-Png $iconSrc 44 44  (Join-Path $assets 'Square44x44Logo.png')
+            Save-Png $iconSrc 150 150 (Join-Path $assets 'Square150x150Logo.png')
+            Save-Png $iconSrc 310 310 (Join-Path $assets 'Square310x310Logo.png')
+            # Wide 磁贴：图标按高度铺满，左右透明
+            $wide = New-Object System.Drawing.Bitmap(310, 150)
+            $wg = [System.Drawing.Graphics]::FromImage($wide)
+            try {
+              $wg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+              $wg.Clear([System.Drawing.Color]::Transparent)
+              $wg.DrawImage($iconSrc, 80, 0, 150, 150)
+            }
+            finally { $wg.Dispose() }
+            $wide.Save((Join-Path $assets 'Wide310x150Logo.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+            $wide.Dispose()
+
+            foreach ($size in 16, 20, 24, 30, 32, 36, 40, 44, 48, 60, 64, 72, 80, 96, 256) {
+              Save-Png $iconSrc $size $size (Join-Path $assets "Square44x44Logo.targetsize-$size.png")
+              Save-Png $iconSrc $size $size (Join-Path $assets "Square44x44Logo.targetsize-${size}_altform-unplated.png")
+              Save-Png $iconSrc $size $size (Join-Path $assets "Square44x44Logo.targetsize-${size}_altform-lightunplated.png")
+            }
+          }
+
+          function New-Manifest([string]$arch, [string]$path) {
+            $xml = @"
+          <?xml version="1.0" encoding="utf-8"?>
+          <Package
+            xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+            xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+            xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+            IgnorableNamespaces="uap rescap">
+            <Identity Name="Waximell.ShimejiSnow" Publisher="$env:PUBLISHER" Version="$env:MSIX_VERSION" ProcessorArchitecture="$arch" />
+            <Properties>
+              <DisplayName>Shimeji Snow</DisplayName>
+              <PublisherDisplayName>Waximell</PublisherDisplayName>
+              <Logo>Assets\StoreLogo.png</Logo>
+            </Properties>
+            <Dependencies>
+              <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+            </Dependencies>
+            <Resources>
+              <Resource Language="en-US" />
+            </Resources>
+            <Applications>
+              <Application Id="ShimejiSnow" Executable="ShimejiSnow.exe" EntryPoint="Windows.FullTrustApplication">
+                <uap:VisualElements
+                  DisplayName="Shimeji Snow"
+                  Description="Shimeji Snow 桌宠：ARM64 / x64 免 Java 发行版"
+                  BackgroundColor="transparent"
+                  Square44x44Logo="Assets\Square44x44Logo.png"
+                  Square150x150Logo="Assets\Square150x150Logo.png">
+                  <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" Square310x310Logo="Assets\Square310x310Logo.png" />
+                </uap:VisualElements>
+              </Application>
+            </Applications>
+            <Capabilities>
+              <!-- 桌面程序必须：完整信任，才能启动 exe、挂全局热键、操作窗口 -->
+              <rescap:Capability Name="runFullTrust" />
+              <!-- 桌宠要写 HKCU\...\Run 做开机自启，还要用真实的 %APPDATA% 状态目录，
+                   不能用 MSIX 的虚拟化重定向，所以要这个受限能力 -->
+              <rescap:Capability Name="unvirtualizedResources" />
+              <!-- 版本检查/更新提示要联网 -->
+              <Capability Name="internetClient" />
+            </Capabilities>
+          </Package>
+          "@
+            Set-Content -Path $path -Value $xml -Encoding utf8
+          }
+
+          $out = Join-Path $env:GITHUB_WORKSPACE 'out'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $priconfig = Join-Path $env:RUNNER_TEMP 'priconfig.xml'
+          & $makepri createconfig /cf $priconfig /dq lang-en-US /o | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw 'makepri createconfig 失败' }
+
+          $armRoot = (Get-ChildItem 'in-arm64' -Recurse -Directory |
+            Where-Object { Test-Path (Join-Path $_.FullName 'ShimejiSnow.exe') } | Select-Object -First 1).FullName
+          $x64Root = (Get-ChildItem 'in-x64\unzipped' -Recurse -Directory |
+            Where-Object { Test-Path (Join-Path $_.FullName 'ShimejiSnow.exe') } | Select-Object -First 1).FullName
+          if (-not $armRoot) { throw '找不到 ARM64 app-image 根目录' }
+          if (-not $x64Root) { throw '找不到 x64 app-image 根目录' }
+          Write-Host "ARM64 源：$armRoot`nx64 源：$x64Root"
+
+          # 图标和 resources.pri 与架构无关，做一份给两个包用。
+          # 只索引 Assets 目录（临时根里放 Assets），避免 MakePri 去啃 200 MB 的 app/runtime。
+          $priRoot = Join-Path $env:RUNNER_TEMP 'priroot'
+          Remove-Item -Recurse -Force $priRoot -ErrorAction SilentlyContinue
+          Initialize-Assets (Join-Path $priRoot 'Assets')
+          & $makepri new /pr $priRoot /cf $priconfig /of (Join-Path $priRoot 'resources.pri') `
+            /in 'Waximell.ShimejiSnow' /o | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw 'makepri new 失败' }
+          $priFile = Join-Path $priRoot 'resources.pri'
+          if (-not (Test-Path $priFile)) { throw '没有生成 resources.pri' }
+          Write-Host ("resources.pri: {0:N1} KB" -f ((Get-Item $priFile).Length / 1KB))
+
+          $packages = @()
+          foreach ($spec in @(@{ Arch = 'arm64'; Src = $armRoot }, @{ Arch = 'x64'; Src = $x64Root })) {
+            $arch = $spec.Arch
+            $pkgRoot = Join-Path $env:RUNNER_TEMP "pkg-$arch"
+            Remove-Item -Recurse -Force $pkgRoot -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force -Path $pkgRoot | Out-Null
+
+            Copy-Item (Join-Path $spec.Src '*') -Destination $pkgRoot -Recurse -Force
+            Copy-Item (Join-Path $priRoot 'Assets') -Destination $pkgRoot -Recurse -Force
+            Copy-Item $priFile -Destination (Join-Path $pkgRoot 'resources.pri') -Force
+            New-Manifest $arch (Join-Path $pkgRoot 'AppxManifest.xml')
+
+            $msix = Join-Path $out "ShimejiSnow-v$($env:VERSION)-$arch.msix"
+            Remove-Item -Force $msix -ErrorAction SilentlyContinue
+            & $makeappx pack /d $pkgRoot /p $msix /o | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "makeappx pack 失败（$arch）" }
+            Write-Host ("{0}: {1:N1} MB" -f $arch, ((Get-Item $msix).Length / 1MB))
+            $packages += $msix
+          }
+
+          $bundleDir = Join-Path $env:RUNNER_TEMP 'bundle'
+          Remove-Item -Recurse -Force $bundleDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+          Copy-Item $packages -Destination $bundleDir -Force
+          $bundle = Join-Path $out "ShimejiSnow-v$($env:VERSION).msixbundle"
+          Remove-Item -Force $bundle -ErrorAction SilentlyContinue
+          & $makeappx bundle /d $bundleDir /p $bundle /bv $env:MSIX_VERSION /o | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw 'makeappx bundle 失败' }
+          Write-Host ("bundle: {0:N1} MB" -f ((Get-Item $bundle).Length / 1MB))
+
+          $sign = if ('${{ github.event_name }}' -eq 'push') { $true } else { $env:SIGN -eq 'true' }
+          if ($sign) {
+            if (-not $env:PFX) { throw '签名已开启但没有 pfx' }
+            foreach ($file in (@($packages) + $bundle)) {
+              & $signtool sign /fd SHA256 /f $env:PFX /p $env:PFX_PASSWORD `
+                /tr 'http://timestamp.digicert.com' /td SHA256 $file | Out-Host
+              if ($LASTEXITCODE -ne 0) { throw "签名失败: $file" }
+
+              # 自签名证书在 runner 上不可信，signtool verify /pa 必然报链错误；
+              # 所以改为确认签名块真的写进了包。
+              Add-Type -AssemblyName System.IO.Compression.FileSystem
+              $signedZip = [IO.Compression.ZipFile]::OpenRead($file)
+              try {
+                $hasSignature = $signedZip.Entries.FullName -contains 'AppxSignature.p7x'
+              }
+              finally { $signedZip.Dispose() }
+              if (-not $hasSignature) { throw "签名后缺少 AppxSignature.p7x: $file" }
+              Write-Host "已签名：$(Split-Path $file -Leaf)"
+            }
+            Write-Host '全部 MSIX / bundle 已签名'
+          }
+
+      # 独立校验一遍产物：架构、manifest、图标、resources.pri、签名。
+      - name: Verify MSIX payloads
+        shell: pwsh
+        env:
+          PUBLISHER: ${{ steps.cert.outputs.publisher }}
+          SIGN: ${{ inputs.sign }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $out = Join-Path $env:GITHUB_WORKSPACE 'out'
+          $archMap = @{ 'arm64' = '0xAA64'; 'x64' = '0x8664' }
+          foreach ($arch in $archMap.Keys) {
+            $msix = Join-Path $out "ShimejiSnow-v$($env:VERSION)-$arch.msix"
+            if (-not (Test-Path $msix)) { throw "缺少 $arch msix" }
+            $zip = [IO.Compression.ZipFile]::OpenRead($msix)
+            try {
+              $names = $zip.Entries.FullName
+              foreach ($need in @('AppxManifest.xml', 'resources.pri',
+                                  'Assets/Square44x44Logo.png',
+                                  'Assets/Square44x44Logo.targetsize-32.png',
+                                  'Assets/Square44x44Logo.targetsize-32_altform-unplated.png',
+                                  'Assets/Square44x44Logo.targetsize-32_altform-lightunplated.png',
+                                  'ShimejiSnow.exe', 'runtime/bin/server/jvm.dll')) {
+                if ($names -notcontains $need) { throw "$arch 的 msix 缺少 $need" }
+              }
+              $reader = New-Object IO.StreamReader($zip.GetEntry('AppxManifest.xml').Open())
+              try { $manifest = $reader.ReadToEnd() } finally { $reader.Dispose() }
+              if ($manifest -notmatch "ProcessorArchitecture=`"$arch`"") { throw "$arch manifest 的架构不对" }
+              if ($manifest -notmatch [regex]::Escape($env:PUBLISHER)) { throw "$arch manifest 的 Publisher 与证书不符" }
+              if ($manifest -notmatch 'runFullTrust') { throw "$arch manifest 缺少 runFullTrust" }
+
+              # exe 必须在 zip 还开着的时候抽出来，关掉之后就取不到 entry 了。
+              $tmpExe = Join-Path $env:RUNNER_TEMP "check-$arch.exe"
+              $exeEntry = $zip.Entries | Where-Object { $_.FullName -eq 'ShimejiSnow.exe' }
+              [IO.Compression.ZipFileExtensions]::ExtractToFile($exeEntry, $tmpExe, $true)
+            }
+            finally { $zip.Dispose() }
+
+            $fs = [IO.File]::OpenRead($tmpExe)
+            try {
+              $br = New-Object IO.BinaryReader($fs)
+              $fs.Seek(0x3C, 'Begin') | Out-Null
+              $pe = $br.ReadInt32()
+              $fs.Seek($pe + 4, 'Begin') | Out-Null
+              $machine = ('0x{0:X4}' -f $br.ReadUInt16())
+            }
+            finally { $fs.Dispose() }
+            if ($machine -ne $archMap[$arch]) { throw "$arch msix 内的 exe 架构是 $machine" }
+            Write-Host "$arch msix OK：exe=$machine"
+          }
+
+          $bundle = Join-Path $out "ShimejiSnow-v$($env:VERSION).msixbundle"
+          if (-not (Test-Path $bundle)) { throw '缺少 msixbundle' }
+          $bz = [IO.Compression.ZipFile]::OpenRead($bundle)
+          try {
+            $inner = $bz.Entries.FullName | Where-Object { $_ -like '*.msix' }
+            if ($inner.Count -ne 2) { throw "bundle 里应有 2 个 msix，实际 $($inner.Count)" }
+            Write-Host "bundle 内含: $($inner -join ', ')"
+            if ($bz.Entries.FullName -notcontains 'AppxBundleManifest.xml') { throw 'bundle 缺少 AppxBundleManifest.xml' }
+          }
+          finally { $bz.Dispose() }
+
+      - name: Write SHA256SUMS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'out'
+          $zipFile = (Get-ChildItem 'in-arm64' -Filter *.zip | Select-Object -First 1).FullName
+          if (-not $zipFile) { throw 'in-arm64 里没有 ARM64 zip' }
+          Copy-Item $zipFile (Join-Path $out (Split-Path $zipFile -Leaf)) -Force
+
+          $lines = foreach ($f in (Get-ChildItem $out -File | Sort-Object Name)) {
+            "{0}  {1}" -f (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower(), $f.Name
+          }
+          $lines | Set-Content -Path (Join-Path $out 'SHA256SUMS.txt') -Encoding utf8
+          $lines | ForEach-Object { Write-Host $_ }
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: out/*
           if-no-files-found: error
           retention-days: 30
 
@@ -490,30 +852,33 @@ jobs:
         if: github.event_name == 'push' || inputs.publish
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: Shimeji Snow ${{ steps.meta.outputs.version }} · Windows on ARM64
-          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: Shimeji Snow ${{ needs.meta.outputs.version }} · Windows ARM64 / x64
+          prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
           generate_release_notes: false
-          files: |
-            ${{ steps.pack.outputs.zip }}
-            ${{ github.workspace }}/SHA256SUMS.txt
+          files: out/*
           body: |
-            ## Shimeji Snow ${{ steps.meta.outputs.version }} — Windows on ARM64 免 Java 包
+            ## Shimeji Snow ${{ needs.meta.outputs.version }} — Windows 桌宠（ARM64 / x64）
 
-            在 GitHub 托管的 `windows-11-arm` 原生 runner 上，用 aarch64 JDK 21 构建；解压即用，不需要另装 JDK 或 JRE。
+            | 文件 | 用途 |
+            |---|---|
+            | `ShimejiSnow-v${{ needs.meta.outputs.version }}-woa-arm64.zip` | ARM64 免安装绿色包，解压双击 |
+            | `ShimejiSnow-v${{ needs.meta.outputs.version }}.msixbundle` | 双架构安装包（推荐，系统自动选架构） |
+            | `ShimejiSnow-v${{ needs.meta.outputs.version }}-arm64.msix` | 仅 ARM64 |
+            | `ShimejiSnow-v${{ needs.meta.outputs.version }}-x64.msix` | 仅 x64 |
+            | `SHA256SUMS.txt` | 校验和 |
 
-            ```
-            ShimejiSnow-v${{ steps.meta.outputs.version }}-woa-arm64/
-            ├── ShimejiSnow.exe
-            ├── app/       # fat jar、conf、img、examples、三份许可证
-            ├── runtime/   # 精简 aarch64 Java 运行时
-            └── mods/      # 中英文 Mod 指南
-            ```
+            ### ARM64 zip
+            在 `windows-11-arm` 原生 runner 上用 aarch64 JDK 21 构建，免 Java；CI 已校验 `ShimejiSnow.exe`、`runtime/bin/java.dll`、`runtime/bin/server/jvm.dll` 均为 `0xAA64`，并用包内 runtime 跑过 Nashorn / ASM / JNA / Gson / FlatLaf 冒烟程序。
 
-            - **架构校验**：CI 已确认 `ShimejiSnow.exe`、`runtime/bin/java.dll`、`runtime/bin/server/jvm.dll` 的 PE Machine 均为 `0xAA64`，并用包内 runtime 实际跑过 Nashorn / ASM / JNA 原生库 / Gson / FlatLaf 的冒烟程序。
-            - **用法**：整包解压到有写权限的目录，双击 `ShimejiSnow.exe`；不要只复制 EXE。
-            - **校验**：`Get-FileHash <zip> -Algorithm SHA256` 与 `SHA256SUMS.txt` 比对。
-            - **范围**：仅适用于 Windows 11 on ARM（Snapdragon X / 8cx 等 aarch64 设备）。CI 只保证构建、打包、架构与类加载正确；透明窗口、多显示器、高 DPI、全局热键、开机自启仍需真机验收。
-            - **许可**：Snow 部分为 BSD-3-Clause，上游与原始项目声明随包保留在 `app/`；角色形象与商标的授权不在代码许可证范围内。
+            ### MSIX / bundle
+            - x64 内容直接取自上游官方 `windows-x64.zip`，未重新编译。
+            - 两个包都带 `runFullTrust`（启动桌面 exe、全局热键、窗口操作）、`unvirtualizedResources`（HKCU 开机自启、真实 `%APPDATA%` 状态目录）、`internetClient`（版本检查）。
+            - 图标提供了普通 / `altform-unplated` / `altform-lightunplated` 三组，并用 `resources.pri` 让任务栏和开始菜单正确选图。
+            - **安装前需信任签名证书**：把发布用证书装进「受信任人」，否则 sideload 会被拦。
+            - 已知限制：MSIX 安装目录只读，桌宠「向程序目录装 Mod」的功能不可用；插件数据目录同理。其余功能与 zip 版一致，仍需真机验收。
+
+            ### 许可
+            Snow 代码为 BSD-3-Clause，三份声明随包保留；角色形象与商标授权不在代码许可证范围内。
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

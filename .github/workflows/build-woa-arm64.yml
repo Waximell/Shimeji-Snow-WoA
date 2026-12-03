@@ -52,6 +52,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.resolve.outputs.version }}
+      build_version: ${{ steps.resolve.outputs.build_version }}
       msix_version: ${{ steps.resolve.outputs.msix_version }}
       tag: ${{ steps.resolve.outputs.tag }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
@@ -94,6 +95,19 @@ jobs:
           catch { Write-Host "::warning::查询上游 release 失败：$($_.Exception.Message)" }
           Write-Host "upstream tag=$upstreamTag  x64=$x64Name"
 
+          # 上游 main 的提交数：用 commits 接口的 Link 头里 last page 反推，
+          # 避免为了数提交去拉整个仓库历史。
+          $commitCount = 0
+          try {
+            $resp = gh api 'repos/SpRiseChen/Shimeji-Snow/commits?per_page=1' -i 2>$null
+            if ($LASTEXITCODE -eq 0 -and $resp) {
+              $linkLine = ($resp | Where-Object { $_ -match '^link:' }) -join ' '
+              if ($linkLine -match '[?&]page=(\d+)>;\s*rel="last"') { $commitCount = [int]$Matches[1] }
+              else { $commitCount = 1 }
+            }
+          }
+          catch { Write-Host "::warning::取上游提交数失败：$($_.Exception.Message)" }
+
           if ($env:EVENT_NAME -eq 'push') {
             $version = $env:REF_NAME -replace '^v', ''
             $tag = $env:REF_NAME
@@ -117,8 +131,10 @@ jobs:
 
           if (-not $x64Url) { throw '拿不到上游 release 的 windows-x64.zip，无法打 x64 MSIX' }
 
+          $buildVersion = if ($commitCount -gt 0) { "$version+$commitCount" } else { $version }
           $zip = "ShimejiSnow-v$version-woa-arm64.zip"
           "version=$version"           | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "build_version=$buildVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "msix_version=$msixVersion"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=$tag"                   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "prerelease=$prerelease"     | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -853,32 +869,19 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
-          name: Shimeji Snow ${{ needs.meta.outputs.version }} · Windows ARM64 / x64
+          name: Shimeji Snow ${{ needs.meta.outputs.build_version }} · Windows ARM64 / x64
           prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
           generate_release_notes: false
           files: out/*
           body: |
-            ## Shimeji Snow ${{ needs.meta.outputs.version }} — Windows 桌宠（ARM64 / x64）
+            此分发随上游 main 编译，为 ${{ needs.meta.outputs.build_version }}
 
-            | 文件 | 用途 |
-            |---|---|
-            | `ShimejiSnow-v${{ needs.meta.outputs.version }}-woa-arm64.zip` | ARM64 免安装绿色包，解压双击 |
-            | `ShimejiSnow-v${{ needs.meta.outputs.version }}.msixbundle` | 双架构安装包（推荐，系统自动选架构） |
-            | `ShimejiSnow-v${{ needs.meta.outputs.version }}-arm64.msix` | 仅 ARM64 |
-            | `ShimejiSnow-v${{ needs.meta.outputs.version }}-x64.msix` | 仅 x64 |
-            | `SHA256SUMS.txt` | 校验和 |
+            本仓库未对项目源码做调整，仅添加打包并运行了打包 ARM64 便携包与 MSIX 的 workflow
 
-            ### ARM64 zip
-            在 `windows-11-arm` 原生 runner 上用 aarch64 JDK 21 构建，免 Java；CI 已校验 `ShimejiSnow.exe`、`runtime/bin/java.dll`、`runtime/bin/server/jvm.dll` 均为 `0xAA64`，并用包内 runtime 跑过 Nashorn / ASM / JNA / Gson / FlatLaf 冒烟程序。
+            经初步测试与上游行为未发现偏离
 
-            ### MSIX / bundle
-            - x64 内容直接取自上游官方 `windows-x64.zip`，未重新编译。
-            - 两个包都带 `runFullTrust`（启动桌面 exe、全局热键、窗口操作）、`unvirtualizedResources`（HKCU 开机自启、真实 `%APPDATA%` 状态目录）、`internetClient`（版本检查）。
-            - 图标提供了普通 / `altform-unplated` / `altform-lightunplated` 三组，并用 `resources.pri` 让任务栏和开始菜单正确选图。
-            - **安装前需信任签名证书**：把发布用证书装进「受信任人」，否则 sideload 会被拦。
-            - 已知限制：MSIX 安装目录只读，桌宠「向程序目录装 Mod」的功能不可用；插件数据目录同理。其余功能与 zip 版一致，仍需真机验收。
+            msix 受沙盒目录影响无法自行添加其他 mod，不建议使用
 
-            ### 许可
-            Snow 代码为 BSD-3-Clause，三份声明随包保留；角色形象与商标授权不在代码许可证范围内。
+            msix 签名为我自行生成的密钥，不保证私钥安全，非常不建议信任，需要使用本项目产物请务必使用便携 zip。
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

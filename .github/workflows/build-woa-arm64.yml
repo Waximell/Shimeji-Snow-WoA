@@ -429,7 +429,7 @@ jobs:
             $injected = $true
           }
           try {
-            & $javaExe -Djava.awt.headless=true -cp "$probeDir;$(Join-Path $dist 'app/ShimejiSnow.jar')" Smoke
+            & $javaExe '-Djava.awt.headless=true' -cp "$probeDir;$(Join-Path $dist 'app/ShimejiSnow.jar')" Smoke
             if ($LASTEXITCODE -ne 0) { throw '冒烟测试失败' }
           }
           finally {
